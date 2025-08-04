@@ -68,11 +68,14 @@ void raiseExecutionError(SanitizerEnvironmentTy::ErrorCodeTy ErrorCode,
 
   // If no thread of this warp has the lock, end execution gracefully.
   bool AnyThreadHasLock = utils::ballotSync(lanes::All, HasLock);
-  if (!AnyThreadHasLock)
-    __gpu_exit();
+  if (!AnyThreadHasLock) {
+#if defined(__AMDGPU__) || defined(__NVPTX__)
+    __gpu_exit(); // TODO: Remove guard, somehow this is being compiled for x86
+#endif
+  }
 
   // One thread will set the location information and signal that the rest of
-  // the wapr that the actual trap can be executed now.
+  // the warp that the actual trap can be executed now.
   if (HasLock)
     setLocation(SE, PC);
 
@@ -87,6 +90,8 @@ void raiseExecutionError(SanitizerEnvironmentTy::ErrorCodeTy ErrorCode,
 } // namespace
 
 extern "C" {
+
+_SAN_ENTRY_ATTRS void __offload_san_mem_access(float *ptr) { *ptr++; }
 
 _SAN_ENTRY_ATTRS void __offload_san_trap_info(uint64_t PC) {
   raiseExecutionError(SanitizerEnvironmentTy::TRAP, PC);

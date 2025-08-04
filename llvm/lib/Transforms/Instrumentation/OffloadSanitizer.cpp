@@ -41,6 +41,7 @@ public:
 private:
   bool shouldInstrumentFunction(Function &Fn);
   bool instrumentFunction(Function &Fn);
+  bool instrumentLoadOrStore(Instruction &I);
   bool instrumentTrapInstruction(IntrinsicInst &II);
 
   FunctionCallee getOrCreateFn(FunctionCallee &FC, StringRef Name, Type *RetTy,
@@ -52,11 +53,20 @@ private:
     return FC;
   }
 
+  /// void __offload_san_mem_access(PtrTy);
+  FunctionCallee MemAccessFn;
+  FunctionCallee getMemAccessFn() {
+    return getOrCreateFn(MemAccessFn, "__offload_san_mem_access", VoidTy,
+                         {/*Load Addr*/ PtrTy});
+  }
+
   /// void __offload_san_trap_info(Int64Ty);
   FunctionCallee TrapInfoFn;
   FunctionCallee getTrapInfoFn() {
     return getOrCreateFn(TrapInfoFn, "__offload_san_trap_info", VoidTy,
-                         {/*PC*/ Int64Ty});
+                         {
+                             /*PC*/ Int64Ty,
+                         });
   }
 
   CallInst *createCall(IRBuilder<> &IRB, FunctionCallee Callee,
@@ -66,6 +76,10 @@ private:
     return Calls.back();
   }
   SmallVector<CallInst *> Calls;
+
+  Value *castToDefaultAS(IRBuilder<> &IRB, Value *Ptr) {
+    return IRB.CreateAddrSpaceCast(Ptr, PtrTy, "to.default.as");
+  }
 
   Value *getPC(IRBuilder<> &IRB) {
     return IRB.CreateIntrinsic(Int64Ty, Intrinsic::amdgcn_s_getpc, {}, nullptr,
@@ -94,6 +108,17 @@ bool OffloadSanitizerImpl::shouldInstrumentFunction(Function &Fn) {
   return !Fn.hasFnAttribute(Attribute::DisableSanitizerInstrumentation);
 }
 
+bool OffloadSanitizerImpl::instrumentLoadOrStore(Instruction &I) {
+  IRBuilder<> IRB(&I);
+
+  const bool IsWrite = isa<StoreInst>(I);
+  Value *Addr = IsWrite ? cast<StoreInst>(I).getPointerOperand()
+                        : cast<LoadInst>(I).getPointerOperand();
+
+  createCall(IRB, getMemAccessFn(), {castToDefaultAS(IRB, Addr)});
+  return true;
+}
+
 bool OffloadSanitizerImpl::instrumentTrapInstruction(IntrinsicInst &II) {
   IRBuilder<> IRB(&II);
   createCall(IRB, getTrapInfoFn(), {getPC(IRB)});
@@ -107,6 +132,11 @@ bool OffloadSanitizerImpl::instrumentFunction(Function &Fn) {
   bool Changed = false;
   for (auto &I : instructions(Fn)) {
     switch (I.getOpcode()) {
+    case Instruction::Load:
+    case Instruction::Store: {
+      Changed |= instrumentLoadOrStore(I);
+      break;
+    }
     case Instruction::Call: {
       auto &CI = cast<CallInst>(I);
       if (auto *II = dyn_cast<IntrinsicInst>(&CI))
@@ -118,7 +148,6 @@ bool OffloadSanitizerImpl::instrumentFunction(Function &Fn) {
       break;
     }
   }
-
 
   return Changed;
 }
